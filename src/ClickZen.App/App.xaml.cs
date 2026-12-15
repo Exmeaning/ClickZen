@@ -24,6 +24,7 @@ public partial class App : Application
     private readonly Microsoft.Extensions.Logging.ILogger<App> _log;
     private readonly CrashReporter _crash;
     private MainWindow? _window;
+    private int _handlingUnhandledException;
 
     public App()
     {
@@ -247,17 +248,38 @@ public partial class App : Application
 
     private async void OnUnhandledException(object sender, Microsoft.UI.Xaml.UnhandledExceptionEventArgs e)
     {
-        _log.LogCritical(e.Exception, "Unhandled UI exception");
-        var file = _crash.Write(e.Exception, "UI");
-        e.Handled = true;
-
-        if (IsSmokeTest)
+        if (Interlocked.Exchange(ref _handlingUnhandledException, 1) != 0)
         {
-            Environment.Exit(3);
+            e.Handled = true;
+            return;
         }
 
-        if (_window?.Content?.XamlRoot is { } root)
+        try
         {
+            // Mark handled before logging or touching UI state: either can fail while the window is closing.
+            e.Handled = true;
+            try
+            {
+                _log.LogCritical(e.Exception, "Unhandled UI exception");
+            }
+            catch (Exception)
+            {
+                // Logging must not re-enter the unhandled-exception path.
+            }
+
+            var file = _crash.Write(e.Exception, "UI");
+            if (IsSmokeTest)
+            {
+                Environment.Exit(3);
+                return;
+            }
+
+            var root = TryGetWindowXamlRoot();
+            if (root is null)
+            {
+                return;
+            }
+
             var loc = _services.GetRequiredService<ILocalizer>();
             var dialog = new ContentDialog
             {
@@ -267,17 +289,32 @@ public partial class App : Application
                 CloseButtonText = loc["Common_Close"],
                 PrimaryButtonText = file is null ? null : loc["Error_OpenFolder"],
             };
-            try
+            if (await dialog.ShowAsync() == ContentDialogResult.Primary && file is not null)
             {
-                if (await dialog.ShowAsync() == ContentDialogResult.Primary && file is not null)
-                {
-                    System.Diagnostics.Process.Start("explorer.exe", $"/select,\"{file}\"");
-                }
+                System.Diagnostics.Process.Start("explorer.exe", $"/select,\"{file}\"");
             }
-            catch (Exception)
-            {
-                // Another dialog may already be open; the report is saved regardless.
-            }
+        }
+        catch (Exception)
+        {
+            e.Handled = true;
+            // Window, dispatcher or service provider may already be closing; never rethrow here.
+        }
+        finally
+        {
+            Volatile.Write(ref _handlingUnhandledException, 0);
+        }
+    }
+
+    private XamlRoot? TryGetWindowXamlRoot()
+    {
+        try
+        {
+            return _window?.Content?.XamlRoot;
+        }
+        catch (Exception)
+        {
+            // WinUI can throw COMException/ObjectDisposedException once the native window is closed.
+            return null;
         }
     }
 }

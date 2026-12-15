@@ -26,8 +26,11 @@ public sealed partial class McpService : ObservableObject, IAsyncDisposable
     private readonly ILoggerFactory _loggers;
     private readonly ILogger<McpService> _log;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly object _disposeLock = new();
     private McpServerHost? _host;
     private DispatcherQueue? _ui;
+    private Task? _disposeTask;
+    private int _disposed;
 
     public McpService(SettingsService settings, McpBackend backend, ILoggerFactory loggers)
     {
@@ -165,10 +168,15 @@ public sealed partial class McpService : ObservableObject, IAsyncDisposable
 
     public async Task StartAsync()
     {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
         await _gate.WaitAsync();
         try
         {
-            if (_host is not null)
+            if (Volatile.Read(ref _disposed) != 0 || _host is not null)
             {
                 return;
             }
@@ -214,26 +222,44 @@ public sealed partial class McpService : ObservableObject, IAsyncDisposable
 
     public async Task StopAsync()
     {
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            return;
+        }
+
         await _gate.WaitAsync();
         try
         {
-            var host = _host;
-            _host = null;
+            if (Volatile.Read(ref _disposed) == 0)
+            {
+                await StopUnderGateAsync();
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private async Task StopUnderGateAsync()
+    {
+        var host = _host;
+        _host = null;
+        try
+        {
             if (host is not null)
             {
                 host.ToolCalled -= OnToolCalled;
                 await host.DisposeAsync();
             }
-
+        }
+        finally
+        {
             Ui(() =>
             {
                 IsRunning = false;
                 OnPropertyChanged(nameof(LocalUrl));
             });
-        }
-        finally
-        {
-            _gate.Release();
         }
     }
 
@@ -274,9 +300,41 @@ public sealed partial class McpService : ObservableObject, IAsyncDisposable
         }
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        await StopAsync();
-        _gate.Dispose();
+        lock (_disposeLock)
+        {
+            _disposeTask ??= DisposeCoreAsync();
+            return new ValueTask(_disposeTask);
+        }
+    }
+
+    private async Task DisposeCoreAsync()
+    {
+        Interlocked.Exchange(ref _disposed, 1);
+        await _gate.WaitAsync();
+        try
+        {
+            try
+            {
+                await StopUnderGateAsync();
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    _log.LogWarning(ex, "MCP service cleanup failed during disposal");
+                }
+                catch (Exception)
+                {
+                    // Disposal must remain safe even if the logging provider is already closing.
+                }
+            }
+        }
+        finally
+        {
+            // Keep the semaphore alive: StopAsync callers may already be queued during disposal.
+            _gate.Release();
+        }
     }
 }

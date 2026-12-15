@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using ClickZen.Core;
 using ClickZen.Core.Persistence;
@@ -11,6 +12,8 @@ public sealed class CrashReporter
 {
     private readonly AppPaths _paths;
     private readonly InMemoryLogSink _logs;
+    private readonly object _writeLock = new();
+    private readonly Dictionary<string, string> _writtenReports = new(StringComparer.Ordinal);
 
     public CrashReporter(AppPaths paths, InMemoryLogSink logs)
     {
@@ -23,8 +26,35 @@ public sealed class CrashReporter
     {
         try
         {
+            var signature = GetSignature(exception);
+            lock (_writeLock)
+            {
+                if (_writtenReports.TryGetValue(signature, out var existing))
+                {
+                    return existing;
+                }
+
+                var file = WriteCore(exception, origin);
+                if (file is not null)
+                {
+                    _writtenReports.Add(signature, file);
+                }
+
+                return file;
+            }
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private string? WriteCore(Exception exception, string origin)
+    {
+        try
+        {
             Directory.CreateDirectory(_paths.CrashDirectory);
-            var file = Path.Combine(_paths.CrashDirectory, $"crash-{DateTime.Now:yyyyMMdd-HHmmss-fff}.txt");
+            var file = Path.Combine(_paths.CrashDirectory, $"crash-{DateTime.Now:yyyyMMdd-HHmmss-fff}-{Guid.NewGuid():N}.txt");
             var sb = new StringBuilder();
             sb.AppendLine("=== ClickZen crash report ===");
             sb.AppendLine($"Time:        {DateTimeOffset.Now:O}");
@@ -53,5 +83,17 @@ public sealed class CrashReporter
         {
             return null;
         }
+    }
+
+    private static string GetSignature(Exception exception)
+    {
+        var signature = new StringBuilder();
+        for (var current = exception; current is not null; current = current.InnerException)
+        {
+            signature.Append(current.GetType().FullName).Append('\n')
+                .Append(current.StackTrace).Append('\n');
+        }
+
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(signature.ToString())));
     }
 }

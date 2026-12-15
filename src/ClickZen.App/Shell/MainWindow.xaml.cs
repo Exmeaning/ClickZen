@@ -1,3 +1,4 @@
+using System.Collections.Specialized;
 using System.ComponentModel;
 using ClickZen.App.Services;
 using ClickZen.Core;
@@ -20,6 +21,7 @@ public sealed partial class MainWindow : Window
     private readonly DispatcherTimer _statusTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private DeviceEntry? _observed;
     private bool _syncingSwitcher;
+    private volatile bool _closed;
 
     public MainWindow(IServiceProvider services)
     {
@@ -51,33 +53,33 @@ public sealed partial class MainWindow : Window
         {
             if (e.PropertyName is nameof(AutomationService.StatusText) or nameof(AutomationService.IsRunning))
             {
-                DispatcherQueue.TryEnqueue(() => StatusEngine.Text = _automation.StatusText);
+                TryEnqueueIfOpen(() => StatusEngine.Text = _automation.StatusText);
             }
         };
         UpdateRecordingStatus();
-        _recording.PropertyChanged += (_, _) => DispatcherQueue.TryEnqueue(UpdateRecordingStatus);
+        _recording.PropertyChanged += (_, _) => TryEnqueueIfOpen(UpdateRecordingStatus);
         var sync = services.GetRequiredService<VariableSyncService>();
         void UpdateSync() => StatusSync.Text = sync.IsRunning
             ? _loc.Format("Status_SyncRunning", sync.Port, sync.Clients.Count)
             : sync.LastError is not null ? _loc["Status_SyncFailed"] : _loc["Status_SyncOff"];
         UpdateSync();
-        sync.PropertyChanged += (_, _) => DispatcherQueue.TryEnqueue(UpdateSync);
+        sync.PropertyChanged += (_, _) => TryEnqueueIfOpen(UpdateSync);
         var mcp = services.GetRequiredService<McpService>();
         void UpdateMcp() => StatusMcp.Text = mcp.IsRunning
             ? _loc.Format("Status_McpRunning", mcp.Port, mcp.CallCount)
             : mcp.LastError is not null ? _loc["Status_McpFailed"] : _loc["Status_McpOff"];
         UpdateMcp();
-        mcp.PropertyChanged += (_, _) => DispatcherQueue.TryEnqueue(UpdateMcp);
+        mcp.PropertyChanged += (_, _) => TryEnqueueIfOpen(UpdateMcp);
 
         DeviceSwitcher.ItemsSource = _hub.Devices;
         DeviceSwitcher.PlaceholderText = _loc["TitleBar_NoDevice"];
         _hub.PropertyChanged += OnHubPropertyChanged;
-        _hub.Devices.CollectionChanged += (_, _) => SyncSwitcher();
+        _hub.Devices.CollectionChanged += OnDevicesCollectionChanged;
         SyncSwitcher();
 
         _statusTimer.Tick += (_, _) => UpdateDeviceStatus();
         _statusTimer.Start();
-        Closed += (_, _) => _statusTimer.Stop();
+        Closed += OnClosed;
     }
 
     public Frame Frame => ContentFrame;
@@ -148,18 +150,28 @@ public sealed partial class MainWindow : Window
 
     private void OnHubPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (_closed)
+        {
+            return;
+        }
+
         if (e.PropertyName == nameof(DeviceHub.Current))
         {
-            DispatcherQueue.TryEnqueue(SyncSwitcher);
+            TryEnqueueIfOpen(SyncSwitcher);
         }
         else if (e.PropertyName == nameof(DeviceHub.StartupError) && _hub.StartupError is { } err)
         {
-            DispatcherQueue.TryEnqueue(() => ShowInfo(err, InfoBarSeverity.Error, _loc["Devices_AdbStartFailed"]));
+            TryEnqueueIfOpen(() => ShowInfo(err, InfoBarSeverity.Error, _loc["Devices_AdbStartFailed"]));
         }
     }
 
     private void SyncSwitcher()
     {
+        if (_closed)
+        {
+            return;
+        }
+
         _syncingSwitcher = true;
         DeviceSwitcher.SelectedItem = _hub.Current;
         _syncingSwitcher = false;
@@ -189,10 +201,55 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnCurrentDeviceChanged(object? sender, PropertyChangedEventArgs e) => DispatcherQueue.TryEnqueue(UpdateDeviceStatus);
+    private void OnDevicesCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        if (!_closed)
+        {
+            SyncSwitcher();
+        }
+    }
+
+    private void OnClosed(object sender, WindowEventArgs args)
+    {
+        _closed = true;
+        _statusTimer.Stop();
+        _hub.PropertyChanged -= OnHubPropertyChanged;
+        _hub.Devices.CollectionChanged -= OnDevicesCollectionChanged;
+        Observe(null);
+    }
+
+    private void TryEnqueueIfOpen(Action action)
+    {
+        if (_closed)
+        {
+            return;
+        }
+
+        try
+        {
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (!_closed)
+                {
+                    action();
+                }
+            });
+        }
+        catch (Exception)
+        {
+            // The native dispatcher can become unavailable while the window is closing.
+        }
+    }
+
+    private void OnCurrentDeviceChanged(object? sender, PropertyChangedEventArgs e) => TryEnqueueIfOpen(UpdateDeviceStatus);
 
     private void UpdateDeviceStatus()
     {
+        if (_closed)
+        {
+            return;
+        }
+
         var entry = _hub.Current;
         if (entry is null)
         {

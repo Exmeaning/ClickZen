@@ -209,6 +209,7 @@ public sealed class ScrcpyConnection : IAsyncDisposable
         await _writeLock.WaitAsync(ct);
         try
         {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             var n = write(_writeBuffer);
             var sent = 0;
             while (sent < n)
@@ -278,7 +279,8 @@ public sealed class ScrcpyConnection : IAsyncDisposable
             s.Dispose();
         }
 
-        _writeLock.Dispose();
+        // _writeLock is intentionally not disposed: a concurrent SendAsync racing with disposal must never see a
+        // disposed semaphore (ObjectDisposedException on Release/WaitAsync). It holds no unmanaged resources.
         return ValueTask.CompletedTask;
     }
 }

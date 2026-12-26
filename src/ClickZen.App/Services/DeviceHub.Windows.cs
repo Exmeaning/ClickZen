@@ -283,7 +283,7 @@ public sealed partial class DeviceHub
         entry.WindowSource = null;
         entry.SessionState = SessionState.Faulted;
         entry.SessionError = WindowEnumerator.IsAlive(source.WindowHandle) ? source.LastError : _loc["Window_Closed"];
-        _ = source.DisposeAsync().AsTask();
+        _ = IgnoreFaultsAsync(source.DisposeAsync().AsTask());
     }
 
     /// <summary>Re-attaches wanted window devices whose window (re)appeared, every couple of seconds.</summary>

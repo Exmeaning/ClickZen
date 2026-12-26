@@ -20,6 +20,30 @@ public interface IMirrorInput
     Task ScrollAsync(PointI device, float hscroll, float vscroll, CancellationToken ct);
 }
 
+/// <summary>
+/// Fire-and-forget guard for mirror input backends. Takes a factory (<see cref="Func{Task}"/>) rather than an already
+/// started <see cref="Task"/> so that synchronous throws (e.g. <c>InvalidOperationException("Device is not connected.")</c>
+/// thrown before an <see cref="IMirrorInput"/> method returns its task) are caught too. Never lets the returned task fault.
+/// </summary>
+public static class MirrorInputGuard
+{
+    public static async Task RunAsync(Func<Task> action, Action<string>? onFailed = null)
+    {
+        try
+        {
+            await action();
+        }
+        catch (OperationCanceledException)
+        {
+            // Cancelled input is not an error.
+        }
+        catch (Exception ex)
+        {
+            onFailed?.Invoke(ex.Message);
+        }
+    }
+}
+
 /// <summary>Mirror input over a scrcpy control channel: every pointer event is forwarded as it happens.</summary>
 public sealed class ScrcpyMirrorInput(ScrcpyTouchInjector injector) : IMirrorInput
 {

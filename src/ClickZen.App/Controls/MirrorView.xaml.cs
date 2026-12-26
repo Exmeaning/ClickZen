@@ -455,7 +455,8 @@ public sealed partial class MirrorView : UserControl
 
         var delta = pt.Properties.MouseWheelDelta / 120f;
         var horizontal = pt.Properties.IsHorizontalMouseWheel;
-        _ = Guard(_input.ScrollAsync(mp.Device, horizontal ? delta : 0, horizontal ? 0 : delta, CancellationToken.None));
+        var input = _input;
+        _ = Guard(() => input.ScrollAsync(mp.Device, horizontal ? delta : 0, horizontal ? 0 : delta, CancellationToken.None));
         e.Handled = true;
     }
 
@@ -468,7 +469,7 @@ public sealed partial class MirrorView : UserControl
             return;
         }
 
-        _ = Guard(input.TouchAsync(phase, finger, device, CancellationToken.None));
+        _ = Guard(() => input.TouchAsync(phase, finger, device, CancellationToken.None));
         TouchForwarded?.Invoke(this, new RawTouchEvent(finger, phase, device, Environment.TickCount64));
     }
 
@@ -486,28 +487,23 @@ public sealed partial class MirrorView : UserControl
     /// <summary>Sends a key press to the device (used by the toolbar and right/middle click).</summary>
     public Task SendKeyAsync(int keyCode)
     {
-        if (_input is null)
+        var input = _input;
+        if (input is null)
         {
             return Task.CompletedTask;
         }
 
         KeyForwarded?.Invoke(this, keyCode);
-        return Guard(_input.KeyAsync(keyCode, CancellationToken.None));
+        return Guard(() => input.KeyAsync(keyCode, CancellationToken.None));
     }
 
     /// <summary>Types text on the device; failures raise <see cref="InputFailed"/>.</summary>
-    public Task SendTextAsync(string text) =>
-        _input is null ? Task.CompletedTask : Guard(_input.TextAsync(text, CancellationToken.None));
-
-    private async Task Guard(Task t)
+    public Task SendTextAsync(string text)
     {
-        try
-        {
-            await t;
-        }
-        catch (Exception ex)
-        {
-            InputFailed?.Invoke(this, ex.Message);
-        }
+        var input = _input;
+        return input is null ? Task.CompletedTask : Guard(() => input.TextAsync(text, CancellationToken.None));
     }
+
+    private Task Guard(Func<Task> action) =>
+        MirrorInputGuard.RunAsync(action, msg => InputFailed?.Invoke(this, msg));
 }

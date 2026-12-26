@@ -98,6 +98,8 @@ public sealed class AdbScrcpyTransport : IScrcpyTransport
         var remote = "localabstract:" + options.SocketName;
         var serverCts = new CancellationTokenSource();
         Task? server = null;
+        Task<ScrcpyConnection>? accept = null;
+        CancellationTokenSource? timeout = null;
         ScrcpyStartResult? result = null;
         try
         {
@@ -110,9 +112,9 @@ public sealed class AdbScrcpyTransport : IScrcpyTransport
                 }
             }, serverCts.Token);
 
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(ConnectTimeout);
-            var accept = ScrcpyConnection.AcceptAsync(listener, options.Video, timeout.Token);
+            accept = ScrcpyConnection.AcceptAsync(listener, options.Video, timeout.Token);
             var first = await Task.WhenAny(accept, server);
             if (first == server)
             {
@@ -120,6 +122,7 @@ public sealed class AdbScrcpyTransport : IScrcpyTransport
             }
 
             var connection = await accept;
+            timeout.Dispose();
             listener.Stop();
             result = new ScrcpyStartResult(connection, server, async () =>
             {
@@ -132,14 +135,27 @@ public sealed class AdbScrcpyTransport : IScrcpyTransport
         }
         catch
         {
+            if (timeout is not null)
+            {
+                try { timeout.Cancel(); } catch (ObjectDisposedException) { }
+            }
+
             listener.Stop();
             await serverCts.CancelAsync();
+            if (accept is not null)
+            {
+                // Observe AcceptAsync's exception: stopping the listener / cancelling timeout faults it after
+                // server won Task.WhenAny, which otherwise leaks an UnobservedTaskException.
+                await IgnoreErrors(accept);
+            }
+
             await IgnoreErrors(_adb.RemoveReverseAsync(serial, remote, CancellationToken.None));
             if (server is not null)
             {
                 await IgnoreErrors(server);
             }
 
+            timeout?.Dispose();
             serverCts.Dispose();
             throw;
         }

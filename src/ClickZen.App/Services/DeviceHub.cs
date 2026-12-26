@@ -224,7 +224,7 @@ public sealed partial class DeviceHub : ObservableObject, IAsyncDisposable
         {
             if (entry.Session is { } session)
             {
-                _ = session.SetSuppressSoftKeyboardAsync(suppress);
+                _ = IgnoreFaultsAsync(session.SetSuppressSoftKeyboardAsync(suppress));
             }
         }
     }
@@ -278,7 +278,7 @@ public sealed partial class DeviceHub : ObservableObject, IAsyncDisposable
 
         if (_settings.Current.Devices.AutoConnectSaved)
         {
-            _ = Task.Run(() => _autoConnector.ConnectSavedAsync(CancellationToken.None), CancellationToken.None);
+            _ = IgnoreFaultsAsync(Task.Run(() => _autoConnector.ConnectSavedAsync(CancellationToken.None), CancellationToken.None));
         }
     }
 
@@ -454,7 +454,7 @@ public sealed partial class DeviceHub : ObservableObject, IAsyncDisposable
             entry.SessionState = s;
             entry.SessionError = session.LastError;
         });
-        session.InputRejected += (_, _) => _ = HandleInputRejectedAsync(entry);
+        session.InputRejected += (_, _) => _ = IgnoreFaultsAsync(HandleInputRejectedAsync(entry));
         entry.Session = session;
         Current ??= entry;
         await session.StartAsync(ct);
@@ -637,7 +637,7 @@ public sealed partial class DeviceHub : ObservableObject, IAsyncDisposable
         {
             Devices.Remove(gone);
             _rootInput.TryRemove(gone.Serial, out _);
-            _ = DisconnectAsync(gone);
+            _ = IgnoreFaultsAsync(DisconnectAsync(gone));
             if (Current == gone)
             {
                 Current = Devices.FirstOrDefault();
@@ -690,9 +690,21 @@ public sealed partial class DeviceHub : ObservableObject, IAsyncDisposable
         {
             _ = await RefreshActiveDisplayAsync(entry);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex)
         {
             _log.LogDebug(ex, "Initial active display query failed for {Serial}", entry.Serial);
+        }
+    }
+
+    private static async Task IgnoreFaultsAsync(Task task)
+    {
+        try
+        {
+            await task;
+        }
+        catch (Exception)
+        {
+            // Fire-and-forget: never leave a faulted task unobserved.
         }
     }
 

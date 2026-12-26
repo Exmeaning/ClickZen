@@ -44,6 +44,8 @@ public sealed record ScrcpySessionOptions
 /// </summary>
 public sealed class ScrcpySession : ILiveFrameSource, IAsyncDisposable
 {
+    private const long NonPrimaryEarlyDropMs = 10_000;
+
     private readonly IScrcpyTransport _transport;
     private readonly ScrcpySessionOptions _options;
     private readonly ILogger? _logger;
@@ -255,6 +257,8 @@ public sealed class ScrcpySession : ILiveFrameSource, IAsyncDisposable
         {
             State = _state == SessionState.Disconnected ? SessionState.Connecting : SessionState.Reconnecting;
             ScrcpyStartResult? started = null;
+            List<Task>? pumpAndServerTasks = null;
+            long connectedAtMs = 0;
             int targetDisplay;
             CancellationTokenSource attemptCts;
             lock (_switchLock)
@@ -289,6 +293,7 @@ public sealed class ScrcpySession : ILiveFrameSource, IAsyncDisposable
                     }
                 };
                 _connection = started.Connection;
+                connectedAtMs = _clock.ElapsedMs;
                 DeviceName = started.Connection.DeviceName;
                 LastError = null;
                 backoff = TimeSpan.FromSeconds(1);
@@ -315,12 +320,39 @@ public sealed class ScrcpySession : ILiveFrameSource, IAsyncDisposable
                     tasks.Add(Task.Run(() => PumpVideoAsync(started.Connection, attemptCts.Token), CancellationToken.None));
                 }
 
+                pumpAndServerTasks = tasks;
+                foreach (var t in tasks)
+                {
+                    // Observe every worker's exception even if another task wins Task.WhenAny (prevents
+                    // TaskScheduler.UnobservedTaskException when switching displays or tearing down the session).
+                    _ = t.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
+                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                }
+
                 var finished = await Task.WhenAny(tasks);
                 await attemptCts.CancelAsync();
                 if (!ct.IsCancellationRequested && !_switchingDisplay)
                 {
                     LastError = finished.Exception?.GetBaseException().Message ?? "Connection closed by the device.";
                     _logger?.LogWarning("scrcpy session for {Serial} (display {DisplayId}) ended: {Error}", Serial, targetDisplay, LastError);
+
+                    // A non-primary virtual display that drops right after connecting (e.g. a stale private display
+                    // that closes the stream) must not be retried forever: fall back to the primary display.
+                    if (targetDisplay > 0
+                        && _clock.ElapsedMs - connectedAtMs < NonPrimaryEarlyDropMs
+                        && _displayId == targetDisplay)
+                    {
+                        lock (_switchLock)
+                        {
+                            if (_displayId == targetDisplay)
+                            {
+                                _logger?.LogWarning("scrcpy session for {Serial} lost non-primary display {DisplayId} immediately; falling back to display 0",
+                                    Serial, targetDisplay);
+                                _displayId = 0;
+                                _switchingDisplay = true;
+                            }
+                        }
+                    }
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -365,11 +397,36 @@ public sealed class ScrcpySession : ILiveFrameSource, IAsyncDisposable
                     }
                 }
 
-                attemptCts.Dispose();
                 if (started is not null)
                 {
-                    await started.DisposeAsync();
+                    try
+                    {
+                        await started.DisposeAsync();
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger?.LogDebug(ex, "Error while disposing scrcpy attempt on {Serial}", Serial);
+                    }
                 }
+
+                if (pumpAndServerTasks is not null)
+                {
+                    // Sockets and the server are closed now: every worker has finished (or finished cancelling).
+                    // Awaiting them observes their exceptions so none surface via UnobservedTaskException.
+                    foreach (var t in pumpAndServerTasks)
+                    {
+                        try
+                        {
+                            await t;
+                        }
+                        catch (Exception)
+                        {
+                            // Already handled / logged above.
+                        }
+                    }
+                }
+
+                attemptCts.Dispose();
             }
 
             if (ct.IsCancellationRequested)
@@ -479,12 +536,24 @@ public sealed class ScrcpySession : ILiveFrameSource, IAsyncDisposable
         }
     }
 
-    private Task SendAsync(Func<byte[], int> write, CancellationToken ct)
+    /// <summary>
+    /// Sends a control message asynchronously. Always returns a faulted <see cref="Task"/> (never throws synchronously)
+    /// when disconnected or when the connection is torn down mid-send, so fire-and-forget callers cannot crash on the call site.
+    /// </summary>
+    private async Task SendAsync(Func<byte[], int> write, CancellationToken ct)
     {
         var c = _connection ?? throw new InvalidOperationException("Device is not connected.");
-        return c.SendAsync(write, ct);
+        try
+        {
+            await c.SendAsync(write, ct);
+        }
+        catch (ObjectDisposedException)
+        {
+            throw new InvalidOperationException("Device is not connected.");
+        }
     }
 
+    /// <summary>True while a live scrcpy control channel is attached and accepting input.</summary>
     public bool IsControlAvailable => _connection is not null && !_inputRejected;
 
     public async ValueTask DisposeAsync()

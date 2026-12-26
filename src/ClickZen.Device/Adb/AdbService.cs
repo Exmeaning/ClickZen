@@ -441,7 +441,34 @@ public sealed class AdbService : IDisposable
     {
         ArgumentException.ThrowIfNullOrEmpty(serial);
         var output = await ShellAsync(serial, "dumpsys window", TimeSpan.FromSeconds(5), ct);
-        return DisplayFocusParser.Parse(output, preferredDisplayId);
+        var active = DisplayFocusParser.Parse(output, preferredDisplayId);
+        if (active.DisplayId <= 0)
+        {
+            // Primary display resolved from dumpsys window alone (the common case on phones): no need for a
+            // large dumpsys display dump. Also avoids leaving an unobserved background shell task behind.
+            return active;
+        }
+
+        var displayDump = await ProbeDisplayDumpAsync(serial, ct);
+        return displayDump is null ? active : DisplayFocusParser.Parse(output, preferredDisplayId, displayDump);
+    }
+
+    /// <summary>Best-effort <c>dumpsys display</c> used to recognise scrcpy virtual display ids; never fails the query.</summary>
+    private async Task<string?> ProbeDisplayDumpAsync(string serial, CancellationToken ct)
+    {
+        try
+        {
+            return await ShellAsync(serial, "dumpsys display", TimeSpan.FromSeconds(5), ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not query dumpsys display for {Serial}; relying on dumpsys window only", serial);
+            return null;
+        }
     }
 
     public Task<byte[]> ScreencapPngAsync(string serial, CancellationToken ct = default) =>
